@@ -11,7 +11,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -49,7 +51,8 @@ func envDur(k string, def time.Duration) time.Duration {
 }
 
 func main() {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	defaults := store.Defaults{
 		QuotaBytes:     envInt("TITLE_STORAGE_QUOTA_BYTES", 32<<20),
 		QuotaObjects:   int(envInt("TITLE_STORAGE_QUOTA_OBJECTS", 256)),
@@ -59,7 +62,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("title-storage: database: %v", err)
 	}
-	defer st.Close()
+	defer closeStore(st.Close)
 	coreClient, err := core.Dial(env("TITLE_STORAGE_CORE_ADDRESS", "127.0.0.1:20001"), os.Getenv("TITLE_STORAGE_CORE_INTERNAL_KEY"))
 	if err != nil {
 		log.Fatalf("title-storage: %v", err)
@@ -93,7 +96,15 @@ func main() {
 	// Expired objects (a TTL on an upload) are never served and uploads never completed expire;
 	// the janitor frees the rows and deletes the trashed blobs (those a write could not delete).
 	go func() {
-		for range time.Tick(10 * time.Minute) {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
 			if n, err := st.Expire(ctx); err != nil {
 				log.Printf("title-storage: expire: %v", err)
 			} else if n > 0 {
@@ -110,12 +121,7 @@ func main() {
 	mux := http.NewServeMux()
 	(&api.Server{Svc: svc, Key: key}).Register(mux)
 	httpAddr := env("TITLE_STORAGE_HTTP_ADDR", "127.0.0.1:20230")
-	go func() {
-		log.Printf("title-storage: http on %s", httpAddr)
-		srv := &http.Server{Addr: httpAddr, Handler: httplog.Middleware(mux), ReadHeaderTimeout: 5 * time.Second}
-		log.Fatal(srv.ListenAndServe())
-	}()
-
+	httpSrv := &http.Server{Addr: httpAddr, Handler: httplog.Middleware(mux), ReadHeaderTimeout: 5 * time.Second}
 	grpcAddr := env("TITLE_STORAGE_GRPC_ADDR", "127.0.0.1:20231")
 	lis, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
@@ -123,18 +129,21 @@ func main() {
 	}
 	gs := grpc.NewServer(grpc.ChainUnaryInterceptor(grpclog.Unary), grpc.MaxRecvMsgSize(int(defaults.MaxObjectBytes)+(1<<20)), grpc.MaxSendMsgSize(256<<20))
 	pb.RegisterTitleStorageServer(gs, grpcapi.New(svc, key))
-	go func() {
-		log.Printf("title-storage: grpc on %s", grpcAddr)
-		log.Fatal(gs.Serve(lis))
-	}()
-
 	// Metrics: none beyond the process yet; the port stays claimed so the block is 20230..20239.
 	metricsAddr := env("TITLE_STORAGE_METRICS_ADDR", "127.0.0.1:20232")
-	go func() {
-		m := http.NewServeMux()
-		m.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
-		log.Fatal(http.ListenAndServe(metricsAddr, m))
-	}()
-
-	select {}
+	m := http.NewServeMux()
+	m.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
+	metrics := &http.Server{Addr: metricsAddr, Handler: m, ReadHeaderTimeout: 5 * time.Second}
+	log.Printf("listening: http=%s grpc=%s metrics=%s", httpAddr, grpcAddr, metricsAddr)
+	errs := make(chan error, 3)
+	go func() { errs <- httpSrv.ListenAndServe() }()
+	go func() { errs <- gs.Serve(lis) }()
+	go func() { errs <- metrics.ListenAndServe() }()
+	select {
+	case err := <-errs:
+		log.Fatalf("listener stopped: %v", err)
+	case <-ctx.Done():
+	}
+	stop()
+	drain(6*time.Second, gs, httpSrv, metrics)
 }

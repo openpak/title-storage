@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.1 — 2026-12-14
+
+- Drain the HTTP, gRPC and metrics listeners on SIGTERM and SIGINT with a six-second deadline.
+
 ## v0.7.0 — 2026-11-05
 
 - `UpdateObjectMeta` (board openpak/prds#146, gap D5 of nex `docs/core-backed-storage.md`): a
